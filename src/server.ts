@@ -1,28 +1,18 @@
-import { Server } from 'socket.io';
-import { Server as Engine } from "@socket.io/bun-engine";
 import path from 'path';
 import { CONFIG } from './config';
 import { SystemMonitor } from './systemMonitor';
+type SseClient = (event: string, data: unknown) => void;
+
 export class AppServer {
-    private io;
+    private clients = new Set<SseClient>();
     private systemMonitor = new SystemMonitor();
-    private engine: Engine;
 
     constructor() {
-        this.io = new Server({
-            cors: {
-                origin: CONFIG.server.corsOrigin,
-                methods: CONFIG.server.corsMethods
-            }
-        });
-
-        this.engine = new Engine({
-            path: "/socket.io/",
-        });
-        this.io.bind(this.engine);
-
-        this.setupSocketIO();
         this.setupMonitoring();
+    }
+
+    private broadcast(event: string, data: unknown) {
+        for (const send of this.clients) send(event, data);
     }
 
     private async handleRequest(req: Request) {
@@ -55,16 +45,34 @@ export class AppServer {
         }
     }
 
-    private setupSocketIO() {
-        this.io.on('connection', (socket) => {
-            console.log('Client connected:', socket.id);
-            socket.emit('initInfo', CONFIG.initInfo);
-            socket.emit('metrics', this.systemMonitor.getMetrics());
-            socket.emit('storageInfo', { storageInfo: this.systemMonitor.getStorageInfo() });
-
-            socket.on('disconnect', () => {
-                console.log('Client disconnected:', socket.id);
-            });
+    private handleEvents(req: Request) {
+        const enc = new TextEncoder();
+        let send: SseClient;
+        const drop = () => this.clients.delete(send);
+        const stream = new ReadableStream({
+            start: (ctrl) => {
+                send = (event, data) => {
+                    try {
+                        ctrl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data) ?? 'null'}\n\n`));
+                    } catch {
+                        drop();
+                    }
+                };
+                this.clients.add(send);
+                send('initInfo', CONFIG.initInfo);
+                send('metrics', this.systemMonitor.getMetrics());
+                send('storageInfo', { storageInfo: this.systemMonitor.getStorageInfo() });
+            },
+            cancel: drop
+        });
+        req.signal.addEventListener('abort', drop);
+        return new Response(stream, {
+            headers: {
+                'Content-Type': 'text/event-stream',
+                'Cache-Control': 'no-cache',
+                'X-Accel-Buffering': 'no',
+                'Access-Control-Allow-Origin': CONFIG.server.corsOrigin
+            }
         });
     }
 
@@ -79,27 +87,25 @@ export class AppServer {
         setInterval(async () => {
             const metrics = await this.systemMonitor.updateMetrics();
             // console.log(metrics);
-            this.io.emit('metrics', metrics);
+            this.broadcast('metrics', metrics);
         }, 1000);
         setInterval(async () => {
             const storageInfo = await this.systemMonitor.updateStorageInfo();
             console.log(storageInfo);
-            this.io.emit('storageInfo', { storageInfo });
+            this.broadcast('storageInfo', { storageInfo });
         }, 5000);
     }
 
     start() {
-        const engineHandler = this.engine.handler();
         Bun.serve({
             port: CONFIG.server.port,
             fetch: async (req, server) => {
-                const url = new URL(req.url);
-                if (url.pathname.startsWith("/socket.io/")) {
-                    return engineHandler.fetch(req, server);
+                if (new URL(req.url).pathname === '/events') {
+                    server.timeout(req, 0); // SSE stays open; don't let Bun's idle timeout close it
+                    return this.handleEvents(req);
                 }
                 return this.handleRequest(req);
-            },
-            websocket: engineHandler.websocket
+            }
         });
         console.log(`Server running on http://localhost:${CONFIG.server.port}`);
     }

@@ -1350,7 +1350,9 @@ function setVolume(volume) {
     console.log(`Volume set to: DAY_VOL=${DAY_VOL}, NIGHT_VOL=${NIGHT_VOL}`);
 }
 
-const socket = io();
+const events = new EventSource('/events');
+// Keeps the socket.on() call sites below; payloads arrive as JSON strings, which saveToMobxStore already parses.
+const socket = { on: (ev, fn) => ev === 'connect' ? events.addEventListener('open', fn) : events.addEventListener(ev, (e) => fn(e.data)) };
 
 let saveToMobxStore = (label) => (data) => {
     try {
@@ -2178,7 +2180,7 @@ function handlePipelineEvent(event) {
                 } else if (ttsText.includes(`${VOLUME_MAGIC} -`)) {
                     setVolume('-10');
                 }
-                resetAll(false);
+                // resetAll(false);
                 return;
             }
             lastTTSAnimation(ttsText);
