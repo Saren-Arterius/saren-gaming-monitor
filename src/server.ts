@@ -1,5 +1,3 @@
-import { Server } from 'socket.io';
-import { Server as Engine } from "@socket.io/bun-engine";
 import path from 'path';
 import { CONFIG } from './config';
 import { SystemMonitor } from './systemMonitor';
@@ -7,29 +5,21 @@ import { IOTMonitor } from './iotMonitor';
 import { InternetMonitor } from './internetMonitor';
 import { LanMonitor, RateHostResult, TransformedRealTimeRate } from './lanMonitor';
 
+type SseClient = { trusted: boolean; send: (event: string, data: unknown) => void };
+
 export class AppServer {
-    private io;
+    private clients = new Set<SseClient>();
     private systemMonitor = new SystemMonitor();
     private iotMonitor = new IOTMonitor();
     private internetMonitor = new InternetMonitor();
     private lanMonitor = new LanMonitor();
-    private engine: Engine;
 
     constructor() {
-        this.io = new Server({
-            cors: {
-                origin: CONFIG.server.corsOrigin,
-                methods: CONFIG.server.corsMethods
-            }
-        });
-
-        this.engine = new Engine({
-            path: "/socket.io/",
-        });
-        this.io.bind(this.engine);
-
-        this.setupSocketIO();
         this.setupMonitoring();
+    }
+
+    private broadcast(event: string, data: unknown, filter?: (c: SseClient) => boolean) {
+        for (const c of this.clients) if (!filter || filter(c)) c.send(event, data);
     }
 
     private async handleRequest(req: Request) {
@@ -98,38 +88,51 @@ export class AppServer {
         }
     }
 
-    private setupSocketIO() {
-        this.io.on('connection', (socket) => {
-            console.log('Client connected:', socket.id);
-            const host = socket.handshake.headers.host;
-            const isTrusted = host === CONFIG.server.trustedHost;
-
-            if (isTrusted) {
-                socket.join('trusted');
-            } else {
-                socket.join('default');
+    private handleEvents(req: Request) {
+        const trusted = req.headers.get('host') === CONFIG.server.trustedHost;
+        const enc = new TextEncoder();
+        let client: SseClient;
+        const drop = () => this.clients.delete(client);
+        const stream = new ReadableStream({
+            start: (ctrl) => {
+                client = {
+                    trusted,
+                    send: (event, data) => {
+                        try {
+                            ctrl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data) ?? 'null'}\n\n`));
+                        } catch {
+                            drop();
+                        }
+                    }
+                };
+                this.clients.add(client);
+                client.send('initInfo', CONFIG.initInfo);
+                client.send('metrics', this.systemMonitor.getMetrics());
+                client.send('lanInfo', { lanInfo: this.lanMonitor.getCachedData() });
+                client.send('storageInfo', { storageInfo: this.systemMonitor.getStorageInfo() });
+                client.send('networkMetrics', {
+                    networkMetrics: this.systemMonitor.getNetworkMetricsPartial(trusted),
+                    iotMetrics: this.iotMonitor.getCachedData(),
+                    internetMetrics: this.internetMonitor.getCachedData()
+                });
+            },
+            cancel: drop
+        });
+        req.signal.addEventListener('abort', drop);
+        return new Response(stream, {
+            headers: {
+                'Content-Type': 'text/event-stream',
+                'Cache-Control': 'no-cache',
+                'X-Accel-Buffering': 'no',
+                'Access-Control-Allow-Origin': CONFIG.server.corsOrigin
             }
-
-            socket.emit('initInfo', CONFIG.initInfo);
-            socket.emit('metrics', this.systemMonitor.getMetrics());
-            socket.emit('lanInfo', {lanInfo: this.lanMonitor.getCachedData()});
-            socket.emit('storageInfo', { storageInfo: this.systemMonitor.getStorageInfo() });
-            socket.emit('networkMetrics', {
-                networkMetrics: this.systemMonitor.getNetworkMetricsPartial(isTrusted),
-                iotMetrics: this.iotMonitor.getCachedData(),
-                internetMetrics: this.internetMonitor.getCachedData()
-            });
-
-            socket.on('disconnect', () => {
-                console.log('Client disconnected:', socket.id);
-            });
         });
     }
     private setupMonitoring() {
         this.iotMonitor.start().catch(e => console.error("Failed to start IOTMonitor", e));
         this.internetMonitor.start().catch(e => console.error("Failed to start InternetMonitor", e));
         this.lanMonitor.start((lanInfo: TransformedRealTimeRate) => {
-            this.io.emit('lanInfo', {lanInfo});
+            this.broadcast('lanInfo', { lanInfo });
         });
         (async () => {
             const metrics = await this.systemMonitor.updateMetrics();
@@ -145,17 +148,17 @@ export class AppServer {
                     const iotMetrics = this.iotMonitor.getCachedData();
                     const internetMetrics = this.internetMonitor.getCachedData();
 
-                    this.io.to('trusted').emit('networkMetrics', {
+                    this.broadcast('networkMetrics', {
                         networkMetrics: this.systemMonitor.getNetworkMetricsPartial(true),
                         iotMetrics,
                         internetMetrics
-                    });
+                    }, c => c.trusted);
 
-                    this.io.to('default').emit('networkMetrics', {
+                    this.broadcast('networkMetrics', {
                         networkMetrics: this.systemMonitor.getNetworkMetricsPartial(false),
                         iotMetrics,
                         internetMetrics
-                    });
+                    }, c => !c.trusted);
                 } catch (e) {
                     console.error(e);
                 }
@@ -165,28 +168,26 @@ export class AppServer {
 
         setInterval(async () => {
             const metrics = await this.systemMonitor.updateMetrics();
-            this.io.emit('metrics', metrics);
+            this.broadcast('metrics', metrics);
         }, 1000);
 
         setInterval(async () => {
             const storageInfo = await this.systemMonitor.updateStorageInfo();
             console.log(storageInfo);
-            this.io.emit('storageInfo', { storageInfo });
+            this.broadcast('storageInfo', { storageInfo });
         }, 5000);
     }
 
     start() {
-        const engineHandler = this.engine.handler();
         Bun.serve({
             port: CONFIG.server.port,
             fetch: async (req, server) => {
-                const url = new URL(req.url);
-                if (url.pathname.startsWith("/socket.io/")) {
-                    return engineHandler.fetch(req, server);
+                if (new URL(req.url).pathname === '/events') {
+                    server.timeout(req, 0); // SSE stays open; don't let Bun's idle timeout close it
+                    return this.handleEvents(req);
                 }
                 return this.handleRequest(req);
-            },
-            websocket: engineHandler.websocket
+            }
         });
         console.log(`Server running on http://localhost:${CONFIG.server.port}`);
     }
