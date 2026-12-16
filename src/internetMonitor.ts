@@ -21,6 +21,7 @@ export class InternetMonitor extends NetworkMonitor<Server, ServerMonitorData> {
         { id: 'github', hostname: 'GitHub', address: 'github.com' },
         { id: 'bilibili', hostname: 'Bilibili', address: 'bilibili.com' },
         { id: 'mgs', hostname: 'Midgardsormr', address: '100.64.0.102' },
+        { id: 'xzg', hostname: 'XZG', address: '192.168.0.121' },
     ];
 
     protected getTargets(): Server[] {

@@ -19,8 +19,8 @@ export const CONFIG = {
                 diskWrite: { max: 5000 * 1024 * 1024 },
                 networkRx: { max: 500 * 1024 * 1024 }, // 4x1000 Network
                 networkTx: { max: 250 * 1024 * 1024 },
-                backupNetworkRx: { max: 6 * 1024 * 1024 }, // 42Mbps Network
-                backupNetworkTx: { max: 1 * 1024 * 1024 }
+                backupNetworkRx: { max: 7.5 * 1024 * 1024 }, // 60Mbps Network
+                backupNetworkTx: { max: 2.5 * 1024 * 1024 }
             },
             fanSpeed: {
                 cpu: { max: 4200 },
