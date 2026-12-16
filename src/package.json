@@ -15,7 +15,7 @@
   "dependencies": {
     "@socket.io/bun-engine": "^0.1.0",
     "ioredis": "^5.8.2",
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "@types/socket.io": "^3.0.2",
